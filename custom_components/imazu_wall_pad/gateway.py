@@ -45,19 +45,22 @@ class PlatformData:
     entities: dict[str, EntityData]
 
 
-def _parse_platform(packet: ImazuPacket) -> Platform:
-    """Parse packet to platform."""
+def _parse_platforms(packet: ImazuPacket) -> list[Platform]:
+    """Parse packet to platforms (a packet may feed more than one platform)."""
     # This platform will be added later.
     if isinstance(packet, AwayPacket):
-        return Platform.BINARY_SENSOR
-    if isinstance(packet, (GasPacket, OutletPacket)):
-        return Platform.SWITCH
+        return [Platform.BINARY_SENSOR]
+    if isinstance(packet, GasPacket):
+        return [Platform.SWITCH]
+    if isinstance(packet, OutletPacket):
+        # 콘센트는 on/off 스위치 + 실시간 소비전력 센서 둘 다 노출
+        return [Platform.SWITCH, Platform.SENSOR]
     if isinstance(packet, ThermostatPacket):
-        return Platform.CLIMATE
+        return [Platform.CLIMATE]
     if isinstance(packet, (LightPacket, DimmingPacket)):
-        return Platform.LIGHT
+        return [Platform.LIGHT]
     if isinstance(packet, FanPacket):
-        return Platform.FAN
+        return [Platform.FAN]
     raise NotImplementedError()
 
 
@@ -121,16 +124,19 @@ class ImazuGateway:
     async def _async_packet_handler(self, packet: ImazuPacket) -> None:
         """Client packet handler."""
         try:
-            platform = _parse_platform(packet)
-            entity_data = self._set_entity_packet(platform, packet)
-
-            if entity_data.device:
+            has_existing = False
+            for platform in _parse_platforms(packet):
+                entity_data = self._set_entity_packet(platform, packet)
+                if entity_data.device:
+                    has_existing = True
+                else:
+                    async_dispatcher_send(
+                        self._hass, self.entity_add_signal(platform), entity_data
+                    )
+            # 기존 엔티티 업데이트는 device_id 시그널로 한 번만(구독자가 모두 수신)
+            if has_existing:
                 async_dispatcher_send(
                     self._hass, f"{DOMAIN}_{self.host}_{packet.device_id}", packet
-                )
-            else:
-                async_dispatcher_send(
-                    self._hass, self.entity_add_signal(platform), entity_data
                 )
         except NotImplementedError:
             _LOGGER.warning("This device is not supported, %s", packet.description())

@@ -16,6 +16,7 @@ PLATFORMS = [
     Platform.SWITCH,
     Platform.FAN,
     Platform.CLIMATE,
+    Platform.SENSOR,
 ]
 PACKET = "packet"
 
