@@ -6,7 +6,6 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass
 
-from wp_imazu.client import ImazuClient
 from wp_imazu.packet import (
     AwayPacket,
     GasPacket,
@@ -25,7 +24,18 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er, restore_state
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity import Entity
-from .const import DOMAIN, PACKET
+
+from .const import (
+    CONF_CONNECTION_TYPE,
+    CONF_DEVICE,
+    CONNECTION_SERIAL,
+    CONNECTION_TCP,
+    DEFAULT_BAUDRATE,
+    DEFAULT_PORT,
+    DOMAIN,
+    PACKET,
+)
+from .helper import connection_to_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -74,14 +84,51 @@ class ImazuGateway:
         self._platforms: dict[Platform, PlatformData] = defaultdict(
             lambda: PlatformData({})
         )
-        self.host: str = self._entry.data[CONF_HOST]
-        self.port: int = self._entry.data[CONF_PORT]
-        self._client = ImazuClient(self.host, self.port)
+
+        # Determine connection type and create appropriate client. Entries created
+        # before CONF_CONNECTION_TYPE existed won't have it, so fall back to
+        # inferring from the stored data (a host means TCP, otherwise serial).
+        self._connection_type = entry.data.get(CONF_CONNECTION_TYPE)
+        if self._connection_type is None:
+            self._connection_type = (
+                CONNECTION_TCP if CONF_HOST in entry.data else CONNECTION_SERIAL
+            )
+
+        if self._connection_type == CONNECTION_SERIAL:
+            self.device: str = entry.data[CONF_DEVICE]
+            self.host: str | None = None
+            self.port: int | None = None
+            self._connection_id = connection_to_id(
+                self._connection_type, None, self.device
+            )
+
+            from .serial_client import SerialClient
+
+            self._client = SerialClient(self.device, DEFAULT_BAUDRATE)
+        else:
+            # TCP connection (e.g. EW11 RS485-to-WiFi bridge). Reuse SerialClient
+            # so the gap-aware send / ack / retry logic applies over TCP too.
+            self.host = entry.data[CONF_HOST]
+            self.port = entry.data.get(CONF_PORT, DEFAULT_PORT)
+            self.device = None
+            self._connection_id = connection_to_id(
+                self._connection_type, self.host, None
+            )
+
+            from .serial_client import SerialClient
+
+            self._client = SerialClient(f"tcp://{self.host}:{self.port}")
+
         self._client.async_packet_handler = self._async_packet_handler
+
+    @property
+    def connection_id(self) -> str:
+        """Return the connection identifier."""
+        return self._connection_id
 
     def entity_add_signal(self, platform: Platform) -> str:
         """Return a signal for the dispatch of a device update."""
-        return f"{DOMAIN}_{self.host}_{str(platform.value)}"
+        return f"{DOMAIN}_{self._connection_id}_{str(platform.value)}"
 
     async def _async_get_entity_last_packet(self, entity_id: str) -> list[ImazuPacket]:
         """Get packet data stored for an entity, if any."""
@@ -136,7 +183,9 @@ class ImazuGateway:
             # 기존 엔티티 업데이트는 device_id 시그널로 한 번만(구독자가 모두 수신)
             if has_existing:
                 async_dispatcher_send(
-                    self._hass, f"{DOMAIN}_{self.host}_{packet.device_id}", packet
+                    self._hass,
+                    f"{DOMAIN}_{self._connection_id}_{packet.device_id}",
+                    packet,
                 )
         except NotImplementedError:
             _LOGGER.warning("This device is not supported, %s", packet.description())

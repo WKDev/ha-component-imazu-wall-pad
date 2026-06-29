@@ -100,7 +100,7 @@ class WPOutletPower(WallPadDevice[OutletPacket], SensorEntity):
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
-                f"{DOMAIN}_{self.gateway.host}_{self.packet.device_id}",
+                f"{DOMAIN}_{self.gateway.connection_id}_{self.packet.device_id}",
                 async_update_packet,
             )
         )
