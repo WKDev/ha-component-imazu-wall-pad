@@ -92,6 +92,11 @@ class WPOutletPower(WallPadDevice[OutletPacket], SensorEntity):
 
         @callback
         def async_update_packet(packet: ImazuPacket) -> None:
+            # 정규화된 aggregate는 전원 1바이트만 남아 metering이 없다.
+            # 이런 짧은 프레임은 무시하고 마지막 metering 값을 유지한다
+            # (전력값이 "알 수 없음"↔수치로 깜빡이는 것 방지).
+            if len(packet.state_value) < 3:
+                return
             if self.packet.hex() == packet.hex():
                 return
             self.packet = packet
