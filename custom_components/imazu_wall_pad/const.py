@@ -25,7 +25,9 @@ PLATFORMS = [
     Platform.FAN,
     Platform.CLIMATE,
     Platform.SENSOR,
-    # Platform.BUTTON,  # EV 호출 버튼 비활성화 — MITM(ESP32 프록시) 없이는 동작 불가
+    # EV 호출 버튼. ESP32 MITM 프록시 뒤에서만 동작(버스 충돌 없이 forward).
+    # MITM 없는 EW11 직결 환경에서는 폴링 충돌로 호출이 실패할 수 있음.
+    Platform.BUTTON,
 ]
 PACKET = "packet"
 
