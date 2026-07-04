@@ -1,5 +1,0 @@
-.pio/
-.vscode/
-tools/ev_capture.log
-tools/outlet_sniff.log
-tools/__pycache__/
