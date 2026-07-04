@@ -1,6 +1,6 @@
 """The Imazu Wall Pad integration."""
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryNotReady
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 from .const import DOMAIN, PLATFORMS
@@ -18,7 +18,7 @@ async def async_setup_entry(
 
     if not await imazu_gateway.async_connect():
         await imazu_gateway.async_close()
-        return False
+        raise ConfigEntryNotReady("Imazu wall pad connection is not ready")
 
     entry.runtime_data = imazu_gateway
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

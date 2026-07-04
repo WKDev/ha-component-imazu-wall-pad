@@ -35,6 +35,8 @@ _POST_SEND_DELAY = 0.05
 _SEND_INTERVAL = 0.3
 _BUS_QUIET = 0.2
 _SEND_MAX_WAIT = 2.0
+_TCP_RECONNECT_INITIAL_DELAY = 1.0
+_TCP_RECONNECT_MAX_DELAY = 30.0
 
 _DEV_THERMOSTAT = 0x18
 _DEV_OUTLET = 0x1F
@@ -162,7 +164,9 @@ class SerialClient:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._connected = False
+        self._closing = False
         self._read_task: asyncio.Task | None = None
+        self._connect_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         self._last_recv = 0.0
         self._last_send = 0.0
@@ -175,35 +179,92 @@ class SerialClient:
 
     async def async_connect(self) -> bool:
         """Connect to the serial port or TCP bridge (e.g. EW11)."""
-        try:
-            if self._tcp_target is not None:
-                host, port = self._tcp_target
-                self._reader, self._writer = await asyncio.open_connection(host, port)
-                _LOGGER.info("Connected to TCP bridge %s:%d", host, port)
-            else:
-                import serial_asyncio  # local serial path only
+        self._closing = False
+        if not await self._async_open_transport():
+            return False
+        self._read_task = asyncio.create_task(self._async_read_loop())
+        return True
 
-                (
-                    self._reader,
-                    self._writer,
-                ) = await serial_asyncio.open_serial_connection(
-                    url=self.device,
-                    baudrate=self.baudrate,
-                    bytesize=8,
-                    parity="N",
-                    stopbits=1,
-                )
-                _LOGGER.info("Connected to serial port %s", self.device)
-            self._connected = True
-            self._read_task = asyncio.create_task(self._async_read_loop())
-            return True
-        except Exception as e:
-            _LOGGER.error("Failed to connect to %s: %s", self.device, e)
+    async def _async_open_transport(self) -> bool:
+        """Open the underlying stream without starting another read loop."""
+        async with self._connect_lock:
+            if self._connected and self._reader and self._writer:
+                return True
             self._connected = False
+            await self._async_close_transport()
+
+            try:
+                if self._tcp_target is not None:
+                    host, port = self._tcp_target
+                    self._reader, self._writer = await asyncio.open_connection(
+                        host, port
+                    )
+                    _LOGGER.info("Connected to TCP bridge %s:%d", host, port)
+                else:
+                    import serial_asyncio  # local serial path only
+
+                    (
+                        self._reader,
+                        self._writer,
+                    ) = await serial_asyncio.open_serial_connection(
+                        url=self.device,
+                        baudrate=self.baudrate,
+                        bytesize=8,
+                        parity="N",
+                        stopbits=1,
+                    )
+                    _LOGGER.info("Connected to serial port %s", self.device)
+                now = time.monotonic()
+                self._connected = True
+                self._last_recv = now
+                self._last_send = 0.0
+                return True
+            except Exception as e:
+                _LOGGER.error("Failed to connect to %s: %s", self.device, e)
+                self._connected = False
+                await self._async_close_transport()
+                return False
+
+    async def _async_close_transport(self) -> None:
+        """Close the current reader/writer pair."""
+        writer = self._writer
+        self._writer = None
+        self._reader = None
+        if writer:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _async_reconnect_tcp(self) -> bool:
+        """Reconnect a TCP bridge until it comes back or the client closes."""
+        delay = _TCP_RECONNECT_INITIAL_DELAY
+        while not self._closing and self._tcp_target is not None:
+            _LOGGER.info("Reconnecting to TCP bridge %s", self.device)
+            if await self._async_open_transport():
+                return True
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _TCP_RECONNECT_MAX_DELAY)
+        return False
+
+    async def _async_ensure_connected(self) -> bool:
+        """Ensure TCP transport is connected before sending."""
+        if self._connected and self._writer:
+            return True
+        if self._tcp_target is None or self._closing:
+            return False
+        try:
+            return await asyncio.wait_for(
+                self._async_open_transport(), timeout=_TCP_RECONNECT_MAX_DELAY
+            )
+        except asyncio.TimeoutError:
+            _LOGGER.warning("Timed out reconnecting to TCP bridge %s", self.device)
             return False
 
     def disconnect(self) -> None:
         """Disconnect from the serial port or TCP bridge."""
+        self._closing = True
         self._connected = False
         if self._read_task:
             self._read_task.cancel()
@@ -217,13 +278,20 @@ class SerialClient:
     async def _async_read_loop(self) -> None:
         """Read data continuously and dispatch complete packets."""
         buffer = bytearray()
-        while self._connected and self._reader:
+        while not self._closing:
+            if not self._connected or not self._reader:
+                if self._tcp_target is None or not await self._async_reconnect_tcp():
+                    break
+                buffer.clear()
+                continue
+
             try:
                 data = await self._reader.read(1024)
                 if not data:
-                    _LOGGER.warning("Connection closed")
+                    _LOGGER.warning("Connection closed: %s", self.device)
                     self._connected = False
-                    break
+                    await self._async_close_transport()
+                    continue
 
                 self._last_recv = time.monotonic()
                 buffer.extend(data)
@@ -267,11 +335,19 @@ class SerialClient:
                 break
             except Exception as e:
                 _LOGGER.error("Error reading from connection: %s", e)
-                await asyncio.sleep(1)
+                self._connected = False
+                await self._async_close_transport()
+                if self._tcp_target is None:
+                    await asyncio.sleep(1)
+                    break
+
+            if self._tcp_target is not None and not self._connected:
+                buffer.clear()
+                await self._async_reconnect_tcp()
 
     async def async_send(self, data: bytes) -> None:
         """Frame and send a single packet (fire-and-forget)."""
-        if not self._connected or not self._writer:
+        if not await self._async_ensure_connected() or not self._writer:
             _LOGGER.warning("Cannot send: not connected")
             return
 
