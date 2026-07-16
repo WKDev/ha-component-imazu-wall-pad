@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -33,6 +34,7 @@ from .const import (
     DEFAULT_BAUDRATE,
     DEFAULT_PORT,
     DOMAIN,
+    EV_STATE_CALLING,
     PACKET,
 )
 from .helper import connection_to_id
@@ -120,6 +122,10 @@ class ImazuGateway:
             self._client = SerialClient(f"tcp://{self.host}:{self.port}")
 
         self._client.async_packet_handler = self._async_packet_handler
+        self._client.async_ev_status_handler = self._async_ev_status_handler
+
+        # EV 호출-고착 추적: 06(호출활성)이 시작된 monotonic 시각. 06이 아니면 None.
+        self._ev_call_started: float | None = None
 
     @property
     def connection_id(self) -> str:
@@ -189,6 +195,21 @@ class ImazuGateway:
                 )
         except NotImplementedError:
             _LOGGER.warning("This device is not supported, %s", packet.description())
+
+    async def _async_ev_status_handler(self, state: int) -> None:
+        """Track how long the EV call has stayed active (06) to detect a stuck latch."""
+        if state == EV_STATE_CALLING:
+            if self._ev_call_started is None:
+                self._ev_call_started = time.monotonic()
+        else:
+            self._ev_call_started = None
+
+    @property
+    def ev_call_stuck_seconds(self) -> float:
+        """Seconds the EV call has been continuously active (0 if idle)."""
+        if self._ev_call_started is None:
+            return 0.0
+        return time.monotonic() - self._ev_call_started
 
     @property
     def connected(self) -> bool:

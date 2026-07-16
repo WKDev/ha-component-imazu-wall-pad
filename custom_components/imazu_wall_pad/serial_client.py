@@ -17,6 +17,12 @@ _PACKET_TAIL = b"\xee"
 _PACKET_HEADER_BYTE = 0xF7
 _PACKET_TAIL_BYTE = 0xEE
 
+# EV(0x34) STATUS(0x04) 프레임 판별용. wp_imazu가 EV를 디코드하지 않으므로 원시
+# 프레임에서 직접 STATE 바이트(인덱스 8)를 뽑아 호출-고착 추적기로 넘긴다.
+_EV_DEVICE_BYTE = 0x34
+_EV_STATUS_CMD = 0x04
+_EV_STATE_INDEX = 8
+
 # Half-duplex settle delay between writes so back-to-back frames (e.g. the
 # startup SCAN burst) don't run into each other on the bus.
 _POST_SEND_DELAY = 0.05
@@ -171,6 +177,7 @@ class SerialClient:
         self._last_recv = 0.0
         self._last_send = 0.0
         self.async_packet_handler = None
+        self.async_ev_status_handler = None
 
     @property
     def connected(self) -> bool:
@@ -317,6 +324,17 @@ class SerialClient:
                     packet_data = bytes(buffer[: end_idx + 1])
                     buffer = buffer[end_idx + 1 :]
                     _LOGGER.debug("Recv frame: %s", packet_data.hex())
+
+                    # EV STATUS는 wp_imazu 파서를 안 타므로 원시 프레임에서 직접 처리.
+                    if (
+                        len(packet_data) > _EV_STATE_INDEX
+                        and packet_data[3] == _EV_DEVICE_BYTE
+                        and packet_data[4] == _EV_STATUS_CMD
+                        and self.async_ev_status_handler
+                    ):
+                        await self.async_ev_status_handler(
+                            packet_data[_EV_STATE_INDEX]
+                        )
 
                     # Parse and handle packet (normalising this wallpad's padded
                     # thermostat and outlet frames into the form wp_imazu understands).
