@@ -76,11 +76,16 @@ class WPLight(WallPadDevice[LightPacket], LightEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on light."""
+        # 낙관적 갱신: UI를 즉시 켜고, 곧 도착할 실제 STATUS가 정정한다.
+        self.packet.state["power"] = LightPacket.Power.ON
+        self.async_write_ha_state()
         make_packet = self.packet.make_change_power(LightPacket.Power.ON)
         await super().async_send_packet(make_packet)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off light."""
+        self.packet.state["power"] = LightPacket.Power.OFF
+        self.async_write_ha_state()
         make_packet = self.packet.make_change_power(LightPacket.Power.OFF)
         await super().async_send_packet(make_packet)
 
@@ -109,13 +114,17 @@ class WPDimmer(WallPadDevice[DimmingPacket], LightEntity):
         """Turn on light."""
         if ATTR_BRIGHTNESS in kwargs:
             brightness = round(kwargs[ATTR_BRIGHTNESS] * 3 / 255)
-            make_packet = self.packet.make_change_brightness(brightness)
         else:
-            make_packet = self.packet.make_change_brightness(3)
-
+            brightness = 3
+        # 낙관적 갱신: 밝기를 즉시 반영하고, 실제 STATUS가 곧 정정한다.
+        self.packet.state["brightness"] = brightness
+        self.async_write_ha_state()
+        make_packet = self.packet.make_change_brightness(brightness)
         await super().async_send_packet(make_packet)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off light."""
+        self.packet.state["brightness"] = 0
+        self.async_write_ha_state()
         make_packet = self.packet.make_change_brightness(0)
         await super().async_send_packet(make_packet)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 
 from wp_imazu.packet import parse_packet
 
@@ -23,24 +22,16 @@ _EV_DEVICE_BYTE = 0x34
 _EV_STATUS_CMD = 0x04
 _EV_STATE_INDEX = 8
 
-# Half-duplex settle delay between writes so back-to-back frames (e.g. the
-# startup SCAN burst) don't run into each other on the bus.
+# Half-duplex settle delay after each write so a burst (e.g. the startup SCAN
+# discovery) doesn't overrun the MITM proxy's inbound queue. This does NOT gate
+# how soon a command reaches the bus — it only spaces consecutive writes.
 _POST_SEND_DELAY = 0.05
 
-# Gap-aware send: the RS485 bus is half-duplex, so transmitting while a device
-# is mid-reply clobbers that reply on the wire. Before writing we wait until BOTH:
-#   * at least _SEND_INTERVAL has passed since our previous write — so a burst of
-#     scans can't outrun the replies (a reply may not have *started* yet, which
-#     would otherwise look like a quiet bus), and
-#   * the bus has been quiet (no received bytes) for _BUS_QUIET — so we don't cut
-#     off a reply that is currently arriving.
-# The wait is capped at _SEND_MAX_WAIT so a continuously busy bus can't block
-# sending forever. This is what makes the startup discovery scan reliable: each
-# scan waits for the previous device's STATUS reply to finish before the next
-# scan goes out. On an idle, already-settled bus the wait is skipped.
-_SEND_INTERVAL = 0.3
-_BUS_QUIET = 0.2
-_SEND_MAX_WAIT = 2.0
+# NOTE: no bus-quiet / send-interval gap-wait. The ESP32 MITM proxy is the sole
+# RS485 master and serialises every write, so HA fires-and-forgets over the :8899
+# socket. The old gap-wait (wait for the bus to fall silent before writing) was
+# both unnecessary here and actively harmful: the :8899 stream mirrors the whole
+# bus, so it is never silent, and every send stalled to the ~2s wait cap.
 _TCP_RECONNECT_INITIAL_DELAY = 1.0
 _TCP_RECONNECT_MAX_DELAY = 30.0
 
@@ -174,8 +165,6 @@ class SerialClient:
         self._read_task: asyncio.Task | None = None
         self._connect_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
-        self._last_recv = 0.0
-        self._last_send = 0.0
         self.async_packet_handler = None
         self.async_ev_status_handler = None
 
@@ -221,10 +210,7 @@ class SerialClient:
                         stopbits=1,
                     )
                     _LOGGER.info("Connected to serial port %s", self.device)
-                now = time.monotonic()
                 self._connected = True
-                self._last_recv = now
-                self._last_send = 0.0
                 return True
             except Exception as e:
                 _LOGGER.error("Failed to connect to %s: %s", self.device, e)
@@ -300,7 +286,6 @@ class SerialClient:
                     await self._async_close_transport()
                     continue
 
-                self._last_recv = time.monotonic()
                 buffer.extend(data)
 
                 # Process complete packets from buffer.
@@ -371,27 +356,15 @@ class SerialClient:
 
         packet = _make_packet(data)
         async with self._send_lock:
-            # Pace the write so we neither outrun a reply that hasn't started yet
-            # (_SEND_INTERVAL since our last write) nor cut off one mid-arrival
-            # (_BUS_QUIET of silence). Bounded so a busy bus can't hang us.
-            deadline = time.monotonic() + _SEND_MAX_WAIT
-            while time.monotonic() < deadline:
-                now = time.monotonic()
-                if (
-                    now - self._last_send >= _SEND_INTERVAL
-                    and now - self._last_recv >= _BUS_QUIET
-                ):
-                    break
-                await asyncio.sleep(0.02)
             try:
                 self._writer.write(packet)
                 await self._writer.drain()
             except Exception as e:  # noqa: BLE001
                 _LOGGER.error("Failed to send packet: %s", e)
                 return
-            self._last_send = time.monotonic()
             _LOGGER.debug("Sent packet: %s", packet.hex())
-            # Brief half-duplex settle so consecutive sends don't collide.
+            # Brief settle so a burst of writes doesn't overrun the MITM proxy's
+            # inbound queue. Does not delay this command reaching the bus.
             await asyncio.sleep(_POST_SEND_DELAY)
 
     async def async_send_wait(self, packet: bytes) -> None:
